@@ -26,6 +26,9 @@ dist\Splitter.exe
 - Per-image overrides (grid, folder, smart grid, crop margin)
 - Smart grid detection for imperfect scanned sheets
 - Smart grid supports non-uniform block sizes (different cell widths/heights)
+- Per-cell independent refinement to handle slight local size/position differences
+- Automatic fallback to regular-grid pattern when separator borders are unclear
+- Adaptive segmentation backend (Sauvola) for difficult scans and unclear borders
 - Clear output quality control (`Massima`, `Bilanciata`, `Compatta`)
 - Orientation selector (`Auto`, `Orizzontale`, `Verticale`) global and per-image
 - Configurable crop margin in pixels (global, per-image, or CLI)

@@ -143,6 +143,7 @@ class SplitterCoreStrictTests(unittest.TestCase):
             self.assertIn("max_abs_straightening_deg", diagnostics)
             self.assertIn("white_border_trimmed_crops", diagnostics)
             self.assertIn("overlap_guard_active", diagnostics)
+            self.assertIn("segmentation_backend", diagnostics)
 
     def test_split_and_resize_negative_margin_is_clamped(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -533,6 +534,37 @@ class SplitterCoreStrictTests(unittest.TestCase):
             heights = sorted({bottom - top for left, top, right, bottom in boxes})
             self.assertGreater(len(widths), 1)
             self.assertGreater(len(heights), 1)
+            self.assertIn("independent_refined_cells", diagnostics)
+
+    @unittest.skipUnless(core.CV_AVAILABLE, "OpenCV not available")
+    def test_refine_boxes_independently_allows_local_cell_adjustment(self):
+        img = Image.new("RGB", (220, 220), "white")
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((14, 14, 124, 102), fill=(20, 20, 20))
+        draw.rectangle((132, 16, 208, 102), fill=(20, 20, 20))
+        draw.rectangle((16, 122, 102, 206), fill=(20, 20, 20))
+        draw.rectangle((116, 120, 208, 206), fill=(20, 20, 20))
+
+        gray = core.np.array(img.convert("L"))
+        seed_boxes = [
+            (0, 0, 110, 110),
+            (110, 0, 220, 110),
+            (0, 110, 110, 220),
+            (110, 110, 220, 220),
+        ]
+        refined, refined_count = core._refine_boxes_independently(gray, seed_boxes)
+
+        self.assertGreater(refined_count, 0)
+        self.assertGreater(refined[0][2], seed_boxes[0][2])
+
+    @unittest.skipUnless(core.CV_AVAILABLE, "OpenCV not available")
+    def test_refine_single_box_ambiguous_full_content_keeps_original(self):
+        img = Image.new("RGB", (120, 120), "black")
+        gray = core.np.array(img.convert("L"))
+        box = (20, 20, 100, 100)
+        refined, changed = core._refine_single_box_independently(gray, box)
+        self.assertFalse(changed)
+        self.assertEqual(refined, box)
 
     @unittest.skipUnless(core.CV_AVAILABLE, "OpenCV not available")
     def test_assess_image_croppability_accepts_irregular_grid(self):
@@ -558,6 +590,29 @@ class SplitterCoreStrictTests(unittest.TestCase):
             self.assertTrue(is_ok)
             self.assertEqual(reason, "ok")
             self.assertIsInstance(diagnostics, dict)
+
+    def test_diagnostics_include_pattern_fallback_used_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            image_path = tmp_path / "single.png"
+            _save_solid_image(image_path, size=(80, 60), image_format="PNG")
+
+            out = core.split_and_resize_image(
+                image_path=str(image_path),
+                images_across=1,
+                images_high=1,
+                output_size=None,
+                custom_folder="diag_fallback",
+                maintain_format=True,
+                smart_grid=False,
+                timestamp="20260303_101010",
+                output_base_dir=tmp_path / "out",
+                crop_margin=0,
+                orientation_mode="auto",
+            )
+            diagnostics = _read_diagnostics(out / "single_diagnostics.json")
+            self.assertIn("pattern_fallback_used", diagnostics)
+            self.assertTrue(diagnostics["pattern_fallback_used"])
 
 
 if __name__ == "__main__":

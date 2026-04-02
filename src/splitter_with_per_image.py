@@ -48,6 +48,7 @@ HELP_TEXT = (
     "- Add images with Browse or drag-and-drop.\n"
     "- Remove items with Remove Selected or clear all with Clear List.\n"
     "- Selecting an item updates preview and per-image settings.\n"
+    "- Preview reflects the currently selected output orientation.\n"
     "\n"
     "Global Default Settings\n"
     "- Configure grid, orientation, crop margin, and output paths.\n"
@@ -64,6 +65,8 @@ HELP_TEXT = (
     "\n"
     "Processing Flow\n"
     "- At start, Splitter validates each file using current effective settings.\n"
+    "- Each detected cell is refined independently to tolerate slight size and alignment differences.\n"
+    "- If separators are too unclear, Splitter can fallback to a regular-grid pattern model.\n"
     "- During crop export, Splitter applies automatic skew control to reduce tilted results.\n"
     "- With margin 0, Splitter runs a post-crop white-border check and trims residual white edges automatically.\n"
     "- With very high margins, Splitter applies an anti-overlap guard to prevent intersections between adjacent crops.\n"
@@ -121,9 +124,17 @@ def build_diagnostic_summary(diagnostics):
     method = diagnostics.get("method")
     if method:
         parts.append(f"method={method}")
+    segmentation_backend = diagnostics.get("segmentation_backend")
+    if segmentation_backend:
+        parts.append(f"seg={segmentation_backend}")
     orientation_mode = diagnostics.get("orientation_mode")
     if orientation_mode:
         parts.append(f"orientation={orientation_mode}")
+    independent_refined = int(diagnostics.get("independent_refined_cells", 0) or 0)
+    if independent_refined > 0:
+        parts.append(f"independent_refined_cells={independent_refined}")
+    if bool(diagnostics.get("pattern_fallback_used", False)):
+        parts.append("pattern_fallback=yes")
 
     malformed = int(diagnostics.get("malformed_cell_flags", 0) or 0)
     offscreen = int(diagnostics.get("offscreen_cells", 0) or 0)
@@ -189,6 +200,8 @@ class ImageSplitterGUI:
         
         self.config = ImageSplitterConfig()
         self.preview_image = None
+        self.preview_cache = {}
+        self._suspend_preview_refresh = False
         self.tooltips = {}
         self.load_tooltips()
         self.create_menubar()
@@ -307,9 +320,11 @@ class ImageSplitterGUI:
         self.global_crop_margin_var.trace('w', lambda *args: self.validate_inputs())
         self.global_images_across_var.trace('w', lambda *args: self.validate_inputs())
         self.global_images_high_var.trace('w', lambda *args: self.validate_inputs())
+        self.global_orientation_mode_var.trace('w', lambda *args: self._on_orientation_change())
         self.crop_margin_var.trace('w', lambda *args: self.validate_inputs())
         self.images_across_var.trace('w', lambda *args: self.validate_inputs())
         self.images_high_var.trace('w', lambda *args: self.validate_inputs())
+        self.orientation_mode_var.trace('w', lambda *args: self._on_orientation_change())
         self.use_custom_settings_var.trace('w', lambda *args: self.on_custom_settings_toggle())
         
     def setup_ui(self):
@@ -726,25 +741,32 @@ class ImageSplitterGUI:
         for img_item in self.config.image_items:
             if str(id(img_item)) == item_id:
                 self.config.selected_item = img_item
-                self.load_preview(img_item)
                 self.load_image_settings(img_item)
+                self.load_preview(img_item)
                 break
                 
     def load_preview(self, img_item):
         """Load and display image preview."""
         try:
-            with Image.open(img_item.file_path) as img:
-                width, height = img.size
-                file_size = img_item.file_path.stat().st_size / 1024
-                
-                info_text = f"{img_item.file_path.name} | {width}x{height} | {file_size:.1f} KB"
-                self.preview_info_label.config(text=info_text)
-                
-                img.thumbnail((self.PREVIEW_SIZE, self.PREVIEW_SIZE), Image.Resampling.LANCZOS)
-                photo = ImageTk.PhotoImage(img)
-                
-                self.preview_image = photo
-                self.preview_label.config(image=photo, text="")
+            thumb, width, height = self._get_cached_preview_payload(img_item.file_path)
+            preview_img = thumb.copy()
+
+            orientation_mode = self._preview_effective_orientation_mode()
+            if orientation_mode == "horizontal" and preview_img.height > preview_img.width:
+                preview_img = preview_img.transpose(Image.Transpose.ROTATE_90)
+            elif orientation_mode == "vertical" and preview_img.width > preview_img.height:
+                preview_img = preview_img.transpose(Image.Transpose.ROTATE_90)
+
+            file_size = img_item.file_path.stat().st_size / 1024
+            info_text = (
+                f"{img_item.file_path.name} | {width}x{height} | {file_size:.1f} KB "
+                f"| Orientamento output: {orientation_mode}"
+            )
+            self.preview_info_label.config(text=info_text)
+
+            photo = ImageTk.PhotoImage(preview_img)
+            self.preview_image = photo
+            self.preview_label.config(image=photo, text="")
         except Exception as e:
             self.preview_label.config(image='', text=f"Error loading preview:\n{str(e)}")
             self.preview_info_label.config(text="Error loading image")
@@ -759,24 +781,28 @@ class ImageSplitterGUI:
         
     def load_image_settings(self, img_item):
         """Load settings for selected image."""
-        if img_item.has_custom_settings():
-            self.use_custom_settings_var.set(True)
-            self.images_across_var.set(img_item.images_across or self.global_images_across_var.get())
-            self.images_high_var.set(img_item.images_high or self.global_images_high_var.get())
-            self.orientation_mode_var.set(
-                self._orientation_label_from_value(
-                    img_item.orientation_mode or self._resolve_orientation_mode(self.global_orientation_mode_var.get())
+        self._suspend_preview_refresh = True
+        try:
+            if img_item.has_custom_settings():
+                self.use_custom_settings_var.set(True)
+                self.images_across_var.set(img_item.images_across or self.global_images_across_var.get())
+                self.images_high_var.set(img_item.images_high or self.global_images_high_var.get())
+                self.orientation_mode_var.set(
+                    self._orientation_label_from_value(
+                        img_item.orientation_mode or self._resolve_orientation_mode(self.global_orientation_mode_var.get())
+                    )
                 )
-            )
-            self.crop_margin_var.set(str(img_item.crop_margin if img_item.crop_margin is not None else self.global_crop_margin_var.get()))
-            self.folder_name_var.set(img_item.custom_folder or self.global_folder_name_var.get())
-        else:
-            self.use_custom_settings_var.set(False)
-            self.images_across_var.set(self.global_images_across_var.get())
-            self.images_high_var.set(self.global_images_high_var.get())
-            self.orientation_mode_var.set(self.global_orientation_mode_var.get())
-            self.crop_margin_var.set(self.global_crop_margin_var.get())
-            self.folder_name_var.set(self.global_folder_name_var.get())
+                self.crop_margin_var.set(str(img_item.crop_margin if img_item.crop_margin is not None else self.global_crop_margin_var.get()))
+                self.folder_name_var.set(img_item.custom_folder or self.global_folder_name_var.get())
+            else:
+                self.use_custom_settings_var.set(False)
+                self.images_across_var.set(self.global_images_across_var.get())
+                self.images_high_var.set(self.global_images_high_var.get())
+                self.orientation_mode_var.set(self.global_orientation_mode_var.get())
+                self.crop_margin_var.set(self.global_crop_margin_var.get())
+                self.folder_name_var.set(self.global_folder_name_var.get())
+        finally:
+            self._suspend_preview_refresh = False
             
     def apply_settings(self):
         """Apply current settings to selected image."""
@@ -894,6 +920,31 @@ class ImageSplitterGUI:
     def _orientation_label_from_value(self, value):
         normalized = str(value or "auto").strip().lower()
         return self.VALUE_TO_ORIENTATION.get(normalized, self.ORIENTATION_AUTO)
+
+    def _preview_effective_orientation_mode(self):
+        if self.config.selected_item and self.use_custom_settings_var.get():
+            return self._resolve_orientation_mode(self.orientation_mode_var.get())
+        return self._resolve_orientation_mode(self.global_orientation_mode_var.get())
+
+    def _on_orientation_change(self):
+        if self._suspend_preview_refresh:
+            return
+        if self.config.selected_item is not None:
+            self.load_preview(self.config.selected_item)
+
+    def _get_cached_preview_payload(self, file_path):
+        key = str(file_path)
+        payload = self.preview_cache.get(key)
+        if payload is not None:
+            return payload
+
+        with Image.open(file_path) as img:
+            width, height = img.size
+            thumb = img.convert("RGB")
+            thumb.thumbnail((self.PREVIEW_SIZE, self.PREVIEW_SIZE), Image.Resampling.LANCZOS)
+        payload = (thumb, width, height)
+        self.preview_cache[key] = payload
+        return payload
 
     def get_effective_image_settings(self, img_item):
         """Resolve effective settings for one image (global + per-image overrides)."""
@@ -1139,6 +1190,7 @@ class ImageSplitterGUI:
         for item in self.listbox.get_children():
             self.listbox.delete(item)
         self.config.image_items.clear()
+        self.preview_cache.clear()
         self.clear_preview()
         self.validate_inputs()
         
@@ -1152,6 +1204,7 @@ class ImageSplitterGUI:
         # Find and remove from image_items
         for img_item in self.config.image_items[:]:
             if str(id(img_item)) == item_id:
+                self.preview_cache.pop(str(img_item.file_path), None)
                 self.config.image_items.remove(img_item)
                 break
                 

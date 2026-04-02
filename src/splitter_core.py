@@ -18,9 +18,33 @@ except ImportError:
     np = None
     CV_AVAILABLE = False
 
+try:
+    from skimage.filters import threshold_sauvola
+    from skimage.measure import label as sk_label
+    from skimage.measure import regionprops as sk_regionprops
+
+    SKIMAGE_AVAILABLE = True
+except ImportError:
+    threshold_sauvola = None
+    sk_label = None
+    sk_regionprops = None
+    SKIMAGE_AVAILABLE = False
+
 
 def is_cv_available():
     return CV_AVAILABLE
+
+
+def is_skimage_available():
+    return SKIMAGE_AVAILABLE
+
+
+def _segmentation_backend_name():
+    if SKIMAGE_AVAILABLE:
+        return "sauvola"
+    if CV_AVAILABLE:
+        return "opencv_adaptive"
+    return "fixed_threshold"
 
 
 def resize_image_keep_aspect_ratio(image, target_size):
@@ -56,6 +80,144 @@ def _smooth_profile(values, kernel_size):
         return values.astype(np.float32)
     kernel = np.ones(kernel_size, dtype=np.float32) / float(kernel_size)
     return np.convolve(values, kernel, mode="same")
+
+
+def _odd_window_size(value, minimum=3):
+    size = int(max(minimum, value))
+    if size % 2 == 0:
+        size += 1
+    return size
+
+
+def _compute_non_white_mask(gray):
+    """
+    Estimate non-white content mask with adaptive thresholding.
+
+    Uses scikit-image Sauvola when available, otherwise OpenCV adaptive threshold,
+    and finally a fixed fallback if needed.
+    """
+    if np is None:
+        return gray < 235
+
+    h, w = gray.shape[:2]
+    min_dim = max(1, min(h, w))
+
+    if SKIMAGE_AVAILABLE and threshold_sauvola is not None and min_dim >= 9:
+        window = _odd_window_size(min(121, max(15, min_dim // 8)))
+        if window >= min_dim:
+            window = _odd_window_size(max(3, min_dim - 2))
+        if window >= 3:
+            thresh = threshold_sauvola(gray, window_size=window, k=0.2)
+            non_white = gray < thresh
+        else:
+            non_white = gray < 235
+    elif CV_AVAILABLE:
+        block = _odd_window_size(min(121, max(15, min_dim // 8)))
+        inv = cv2.adaptiveThreshold(
+            gray,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY_INV,
+            block,
+            7,
+        )
+        non_white = inv > 0
+    else:
+        non_white = gray < 235
+
+    if np is not None:
+        adaptive_ratio = float(np.mean(non_white))
+        fixed_non_white = gray < 235
+        fixed_ratio = float(np.mean(fixed_non_white))
+        # Guard against degenerate adaptive masks (e.g. all-dark crops turning fully white).
+        if (adaptive_ratio < 0.01 and fixed_ratio > 0.05) or (adaptive_ratio > 0.99 and fixed_ratio < 0.95):
+            non_white = fixed_non_white
+
+    if CV_AVAILABLE:
+        mask_u8 = (non_white.astype(np.uint8) * 255)
+        kernel = np.ones((3, 3), dtype=np.uint8)
+        mask_u8 = cv2.morphologyEx(mask_u8, cv2.MORPH_OPEN, kernel)
+        mask_u8 = cv2.morphologyEx(mask_u8, cv2.MORPH_CLOSE, kernel)
+        non_white = mask_u8 > 0
+
+    return non_white
+
+
+def _compute_white_mask(gray):
+    non_white = _compute_non_white_mask(gray)
+    if np is None:
+        return ~non_white
+    return np.logical_not(non_white)
+
+
+def _largest_component_bbox(non_white_mask, min_area_ratio=0.004):
+    """
+    Return bbox (left, top, right, bottom) of the largest meaningful component.
+
+    Coordinates are relative to the input mask and right/bottom are exclusive.
+    """
+    if non_white_mask is None:
+        return None
+    if np is None:
+        return None
+
+    mask = non_white_mask.astype(bool)
+    h, w = mask.shape[:2]
+    if h <= 0 or w <= 0:
+        return None
+    total = int(h * w)
+    min_area = max(12, int(total * float(min_area_ratio)))
+    center_x = 0.5 * (w - 1)
+    center_y = 0.5 * (h - 1)
+    norm = max(1.0, (w * w + h * h) ** 0.5)
+
+    best_bbox = None
+    best_score = None
+
+    if SKIMAGE_AVAILABLE and sk_label is not None and sk_regionprops is not None:
+        try:
+            labels = sk_label(mask, connectivity=2)
+            for prop in sk_regionprops(labels):
+                area = int(prop.area)
+                if area < min_area:
+                    continue
+                min_row, min_col, max_row, max_col = [int(v) for v in prop.bbox]
+                cx = 0.5 * (min_col + max_col - 1)
+                cy = 0.5 * (min_row + max_row - 1)
+                center_penalty = ((cx - center_x) ** 2 + (cy - center_y) ** 2) ** 0.5 / norm
+                score = float(area) - (0.2 * center_penalty * total)
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_bbox = (min_col, min_row, max_col, max_row)
+        except Exception:
+            best_bbox = None
+            best_score = None
+
+    if best_bbox is None and CV_AVAILABLE:
+        mask_u8 = mask.astype(np.uint8)
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(mask_u8, connectivity=8)
+        for label_idx in range(1, int(num_labels)):
+            area = int(stats[label_idx, cv2.CC_STAT_AREA])
+            if area < min_area:
+                continue
+            x = int(stats[label_idx, cv2.CC_STAT_LEFT])
+            y = int(stats[label_idx, cv2.CC_STAT_TOP])
+            ww = int(stats[label_idx, cv2.CC_STAT_WIDTH])
+            hh = int(stats[label_idx, cv2.CC_STAT_HEIGHT])
+            cx, cy = centroids[label_idx]
+            center_penalty = ((float(cx) - center_x) ** 2 + (float(cy) - center_y) ** 2) ** 0.5 / norm
+            score = float(area) - (0.2 * center_penalty * total)
+            if best_score is None or score > best_score:
+                best_score = score
+                best_bbox = (x, y, x + ww, y + hh)
+
+    if best_bbox is None:
+        return None
+
+    left, top, right, bottom = [int(v) for v in best_bbox]
+    if right - left < 2 or bottom - top < 2:
+        return None
+    return (left, top, right, bottom)
 
 
 def _find_high_bands(profile, threshold, min_width):
@@ -144,7 +306,7 @@ def _detect_separator_observations(gray, splits, axis):
         return None, None, None
 
     axis_len = gray.shape[1] if axis == "x" else gray.shape[0]
-    white_mask = gray > 215
+    white_mask = _compute_white_mask(gray)
     profile = white_mask.mean(axis=0 if axis == "x" else 1).astype(np.float32)
     profile = _smooth_profile(profile, max(5, axis_len // 200))
 
@@ -266,12 +428,23 @@ def _trim_cell_bounds(gray, left, top, right, bottom):
     if cell.size == 0:
         return left, top, right, bottom
 
-    non_white_mask = cell < 235
+    non_white_mask = _compute_non_white_mask(cell)
+    component_bbox = _largest_component_bbox(non_white_mask, min_area_ratio=0.006)
+    if component_bbox is not None:
+        comp_left, comp_top, comp_right, comp_bottom = component_bbox
+        pad = 1
+        trimmed_left = clip_left + max(0, comp_left - pad)
+        trimmed_top = clip_top + max(0, comp_top - pad)
+        trimmed_right = clip_left + min(cell.shape[1], comp_right + pad)
+        trimmed_bottom = clip_top + min(cell.shape[0], comp_bottom + pad)
+        if (trimmed_right - trimmed_left) >= 8 and (trimmed_bottom - trimmed_top) >= 8:
+            return trimmed_left, trimmed_top, trimmed_right, trimmed_bottom
+
     col_ratio = non_white_mask.mean(axis=0)
     row_ratio = non_white_mask.mean(axis=1)
 
-    active_cols = np.where(col_ratio > 0.02)[0]
-    active_rows = np.where(row_ratio > 0.02)[0]
+    active_cols = np.where(col_ratio > 0.012)[0]
+    active_rows = np.where(row_ratio > 0.012)[0]
     if len(active_cols) == 0 or len(active_rows) == 0:
         return left, top, right, bottom
 
@@ -282,8 +455,8 @@ def _trim_cell_bounds(gray, left, top, right, bottom):
 
     cell_width = clip_right - clip_left
     cell_height = clip_bottom - clip_top
-    max_trim_x = max(1, int(cell_width * 0.22))
-    max_trim_y = max(1, int(cell_height * 0.22))
+    max_trim_x = max(1, int(cell_width * 0.16))
+    max_trim_y = max(1, int(cell_height * 0.16))
 
     local_left = min(local_left, max_trim_x)
     local_top = min(local_top, max_trim_y)
@@ -299,6 +472,160 @@ def _trim_cell_bounds(gray, left, top, right, bottom):
     if trimmed_right - trimmed_left < 8 or trimmed_bottom - trimmed_top < 8:
         return left, top, right, bottom
     return trimmed_left, trimmed_top, trimmed_right, trimmed_bottom
+
+
+def _fit_span_size(start, end, min_size, max_size, limit):
+    size = max(1, int(end - start))
+    min_size = max(1, int(min_size))
+    max_size = max(min_size, int(max_size))
+    if size < min_size:
+        size = min_size
+    elif size > max_size:
+        size = max_size
+
+    center = 0.5 * (float(start) + float(end))
+    new_start = int(round(center - (size / 2.0)))
+    new_end = new_start + size
+
+    if new_start < 0:
+        new_end -= new_start
+        new_start = 0
+    if new_end > limit:
+        new_start -= (new_end - limit)
+        new_end = limit
+
+    new_start = max(0, new_start)
+    new_end = min(limit, max(new_start + 1, new_end))
+    return new_start, new_end
+
+
+def _refine_single_box_independently(
+    gray,
+    box,
+    search_ratio=0.10,
+    activity_threshold=0.02,
+    max_adjust_ratio=0.20,
+):
+    """
+    Refine one box using local content only, allowing slight per-cell misalignment.
+
+    Unlike global separator fitting, this does not assume identical cell dimensions.
+    """
+    left, top, right, bottom = [int(v) for v in box]
+    img_h, img_w = gray.shape[:2]
+
+    width = max(1, right - left)
+    height = max(1, bottom - top)
+    if width < 8 or height < 8:
+        return (left, top, right, bottom), False
+
+    pad_x = max(4, int(round(width * float(search_ratio))))
+    pad_y = max(4, int(round(height * float(search_ratio))))
+
+    roi_left = max(0, left - pad_x)
+    roi_top = max(0, top - pad_y)
+    roi_right = min(img_w, right + pad_x)
+    roi_bottom = min(img_h, bottom + pad_y)
+    if roi_right - roi_left < 8 or roi_bottom - roi_top < 8:
+        return (left, top, right, bottom), False
+
+    roi = gray[roi_top:roi_bottom, roi_left:roi_right]
+    if roi.size == 0:
+        return (left, top, right, bottom), False
+
+    non_white = _compute_non_white_mask(roi)
+    non_white_count = int(np.count_nonzero(non_white))
+    if non_white_count < max(40, int(roi.size * 0.008)):
+        return (left, top, right, bottom), False
+    non_white_ratio = non_white_count / float(max(1, roi.size))
+    # Ambiguous case: almost entire ROI is active, so borders are not reliable.
+    if non_white_ratio >= 0.92:
+        return (left, top, right, bottom), False
+
+    component_bbox = _largest_component_bbox(non_white, min_area_ratio=0.005)
+    if component_bbox is not None:
+        comp_left, comp_top, comp_right, comp_bottom = component_bbox
+        cand_left = roi_left + int(comp_left) - 1
+        cand_right = roi_left + int(comp_right) + 1
+        cand_top = roi_top + int(comp_top) - 1
+        cand_bottom = roi_top + int(comp_bottom) + 1
+    else:
+        col_ratio = non_white.mean(axis=0)
+        row_ratio = non_white.mean(axis=1)
+        active_cols = np.where(col_ratio >= float(activity_threshold))[0]
+        active_rows = np.where(row_ratio >= float(activity_threshold))[0]
+        if len(active_cols) == 0 or len(active_rows) == 0:
+            return (left, top, right, bottom), False
+
+        roi_width = max(1, roi_right - roi_left)
+        roi_height = max(1, roi_bottom - roi_top)
+        active_width = int(active_cols[-1] - active_cols[0] + 1)
+        active_height = int(active_rows[-1] - active_rows[0] + 1)
+        # If almost all local ROI is active, borders are ambiguous: keep original box.
+        if (active_width >= int(roi_width * 0.92)) or (active_height >= int(roi_height * 0.92)):
+            return (left, top, right, bottom), False
+
+        cand_left = roi_left + int(active_cols[0]) - 1
+        cand_right = roi_left + int(active_cols[-1]) + 2
+        cand_top = roi_top + int(active_rows[0]) - 1
+        cand_bottom = roi_top + int(active_rows[-1]) + 2
+
+    cand_left = max(0, cand_left)
+    cand_top = max(0, cand_top)
+    cand_right = min(img_w, cand_right)
+    cand_bottom = min(img_h, cand_bottom)
+
+    max_expand_x = max(2, int(round(width * float(max_adjust_ratio) * 0.55)))
+    max_expand_y = max(2, int(round(height * float(max_adjust_ratio) * 0.55)))
+    max_shrink_x = max(3, int(round(width * 0.24)))
+    max_shrink_y = max(3, int(round(height * 0.24)))
+
+    refined_left = int(np.clip(cand_left, left - max_expand_x, left + max_shrink_x))
+    refined_right = int(np.clip(cand_right, right - max_shrink_x, right + max_expand_x))
+    refined_top = int(np.clip(cand_top, top - max_expand_y, top + max_shrink_y))
+    refined_bottom = int(np.clip(cand_bottom, bottom - max_shrink_y, bottom + max_expand_y))
+
+    refined_left, refined_right = _fit_span_size(
+        refined_left,
+        refined_right,
+        min_size=max(8, int(round(width * 0.62))),
+        max_size=max(12, int(round(width * 1.25))),
+        limit=img_w,
+    )
+    refined_top, refined_bottom = _fit_span_size(
+        refined_top,
+        refined_bottom,
+        min_size=max(8, int(round(height * 0.62))),
+        max_size=max(12, int(round(height * 1.25))),
+        limit=img_h,
+    )
+
+    orig_center_x = 0.5 * (left + right)
+    orig_center_y = 0.5 * (top + bottom)
+    refined_center_x = 0.5 * (refined_left + refined_right)
+    refined_center_y = 0.5 * (refined_top + refined_bottom)
+    max_center_shift_x = max(4.0, width * 0.15)
+    max_center_shift_y = max(4.0, height * 0.15)
+    if abs(refined_center_x - orig_center_x) > max_center_shift_x:
+        return (left, top, right, bottom), False
+    if abs(refined_center_y - orig_center_y) > max_center_shift_y:
+        return (left, top, right, bottom), False
+
+    refined_box = (refined_left, refined_top, refined_right, refined_bottom)
+    changed = any(abs(int(a) - int(b)) >= 2 for a, b in zip(refined_box, (left, top, right, bottom)))
+    return refined_box, changed
+
+
+def _refine_boxes_independently(gray, boxes):
+    """Apply independent local refinement to each box."""
+    refined = []
+    changed_count = 0
+    for box in boxes:
+        updated, changed = _refine_single_box_independently(gray, box)
+        refined.append(updated)
+        if changed:
+            changed_count += 1
+    return refined, changed_count
 
 
 def _compute_grid_diagnostics(crop_boxes, image_size, method, observed_x_count, observed_y_count, expected_x, expected_y):
@@ -410,6 +737,8 @@ def detect_smart_grid_boxes(image, images_across, images_high, return_diagnostic
     if len(boxes) != expected_parts:
         return (None, None) if return_diagnostics else None
 
+    boxes, independent_refined_cells = _refine_boxes_independently(gray, boxes)
+
     if use_regular_model:
         method = "fitted_regular_grid"
 
@@ -422,6 +751,9 @@ def detect_smart_grid_boxes(image, images_across, images_high, return_diagnostic
         expected_x=expected_v,
         expected_y=expected_h,
     )
+    diagnostics["segmentation_backend"] = _segmentation_backend_name()
+    diagnostics["independent_refinement_enabled"] = True
+    diagnostics["independent_refined_cells"] = int(independent_refined_cells)
 
     return (boxes, diagnostics) if return_diagnostics else boxes
 
@@ -604,10 +936,11 @@ def _edge_white_ratios(image, white_threshold=240):
 
     if np is not None:
         gray = np.array(gray_image, dtype=np.uint8)
-        top_ratio = float(np.mean(gray[0, :] >= white_threshold))
-        bottom_ratio = float(np.mean(gray[-1, :] >= white_threshold))
-        left_ratio = float(np.mean(gray[:, 0] >= white_threshold))
-        right_ratio = float(np.mean(gray[:, -1] >= white_threshold))
+        white_mask = _compute_white_mask(gray)
+        top_ratio = float(np.mean(white_mask[0, :]))
+        bottom_ratio = float(np.mean(white_mask[-1, :]))
+        left_ratio = float(np.mean(white_mask[:, 0]))
+        right_ratio = float(np.mean(white_mask[:, -1]))
         return top_ratio, bottom_ratio, left_ratio, right_ratio
 
     pixels = gray_image.load()
@@ -636,16 +969,16 @@ def _edge_white_ratios(image, white_threshold=240):
     )
 
 
-def _has_strong_white_border(image, white_threshold=240, min_white_ratio=0.97):
+def _has_strong_white_border(image, white_threshold=240, min_white_ratio=0.92):
     top_ratio, bottom_ratio, left_ratio, right_ratio = _edge_white_ratios(image, white_threshold=white_threshold)
     return any(ratio >= float(min_white_ratio) for ratio in (top_ratio, bottom_ratio, left_ratio, right_ratio))
 
 
 def _trim_white_borders_from_crop(
     image,
-    max_trim_ratio=0.22,
+    max_trim_ratio=0.36,
     white_threshold=240,
-    min_white_ratio=0.97,
+    min_white_ratio=0.92,
 ):
     """
     Trim strong white borders from a crop without over-cutting the useful content.
@@ -663,13 +996,16 @@ def _trim_white_borders_from_crop(
         if gray.size == 0:
             return image, (0, 0, 0, 0), False
 
-        non_white_ratio = float(np.mean(gray < max(0, white_threshold - 14)))
+        non_white_mask = _compute_non_white_mask(gray)
+        non_white_ratio = float(np.mean(non_white_mask))
         if non_white_ratio < 0.01:
             return image, (0, 0, 0, 0), False
 
-        white_mask = gray >= white_threshold
+        white_mask = np.logical_not(non_white_mask)
         col_white_ratio = white_mask.mean(axis=0)
         row_white_ratio = white_mask.mean(axis=1)
+        col_non_white_ratio = non_white_mask.mean(axis=0)
+        row_non_white_ratio = non_white_mask.mean(axis=1)
     else:
         pixels = gray_image.load()
         non_white_pixels = 0
@@ -690,12 +1026,16 @@ def _trim_white_borders_from_crop(
 
         col_white_ratio = [count / float(height) for count in col_white_counts]
         row_white_ratio = [count / float(width) for count in row_white_counts]
+        col_non_white_ratio = [1.0 - float(v) for v in col_white_ratio]
+        row_non_white_ratio = [1.0 - float(v) for v in row_white_ratio]
 
     max_trim_x = max(1, int(width * float(max_trim_ratio)))
     max_trim_y = max(1, int(height * float(max_trim_ratio)))
 
     left_trim = 0
     while left_trim < max_trim_x and left_trim < (width - 2) and float(col_white_ratio[left_trim]) >= float(min_white_ratio):
+        if float(col_non_white_ratio[left_trim]) > 0.06:
+            break
         left_trim += 1
 
     right_trim = 0
@@ -703,10 +1043,14 @@ def _trim_white_borders_from_crop(
         idx = width - 1 - right_trim
         if float(col_white_ratio[idx]) < float(min_white_ratio):
             break
+        if float(col_non_white_ratio[idx]) > 0.06:
+            break
         right_trim += 1
 
     top_trim = 0
     while top_trim < max_trim_y and top_trim < (height - 2) and float(row_white_ratio[top_trim]) >= float(min_white_ratio):
+        if float(row_non_white_ratio[top_trim]) > 0.06:
+            break
         top_trim += 1
 
     bottom_trim = 0
@@ -714,7 +1058,20 @@ def _trim_white_borders_from_crop(
         idx = height - 1 - bottom_trim
         if float(row_white_ratio[idx]) < float(min_white_ratio):
             break
+        if float(row_non_white_ratio[idx]) > 0.06:
+            break
         bottom_trim += 1
+
+    if np is not None:
+        component_bbox = _largest_component_bbox(non_white_mask, min_area_ratio=0.003)
+        if component_bbox is not None:
+            comp_left, comp_top, comp_right, comp_bottom = component_bbox
+            # Clamp to the detected content bbox without keeping an extra safety ring:
+            # users prefer less residual white border over conservative padding.
+            left_trim = min(left_trim, max(0, comp_left))
+            right_trim = min(right_trim, max(0, width - comp_right))
+            top_trim = min(top_trim, max(0, comp_top))
+            bottom_trim = min(bottom_trim, max(0, height - comp_bottom))
 
     if left_trim == 0 and right_trim == 0 and top_trim == 0 and bottom_trim == 0:
         return image, (0, 0, 0, 0), False
@@ -740,9 +1097,29 @@ def _median_int(values):
     return int(round((ordered[mid - 1] + ordered[mid]) / 2.0))
 
 
-def _should_enable_overlap_guard(crop_margin, crop_boxes):
+def _should_enable_overlap_guard(
+    crop_margin,
+    crop_boxes,
+    images_across=None,
+    images_high=None,
+    preexisting_overlap_pairs=0,
+    preexisting_max_overlap_px=0,
+):
     crop_margin = int(max(0, crop_margin or 0))
-    if crop_margin <= 0 or len(crop_boxes) <= 1:
+    if len(crop_boxes) <= 1:
+        return False
+
+    if int(preexisting_overlap_pairs or 0) > 0:
+        spans = []
+        for left, top, right, bottom in crop_boxes:
+            spans.append(max(1, int(right - left)))
+            spans.append(max(1, int(bottom - top)))
+        typical_span = max(1, _median_int(spans))
+        trigger_overlap = max(6, int(round(typical_span * 0.08)))
+        if int(preexisting_max_overlap_px or 0) >= trigger_overlap:
+            return True
+
+    if crop_margin <= 0:
         return False
 
     spans = []
@@ -1064,7 +1441,22 @@ def split_and_resize_image(
             )
 
         effective_crop_boxes = [_expand_box_with_margin(crop_box, crop_margin) for crop_box in crop_boxes]
-        overlap_guard_active = _should_enable_overlap_guard(crop_margin, crop_boxes)
+        preexisting_overlap_pairs = 0
+        preexisting_max_overlap_px = 0
+        if images_across > 1 or images_high > 1:
+            preexisting_overlap_pairs, preexisting_max_overlap_px = _count_adjacent_overlaps(
+                crop_boxes,
+                images_across,
+                images_high,
+            )
+        overlap_guard_active = _should_enable_overlap_guard(
+            crop_margin,
+            effective_crop_boxes,
+            images_across=images_across,
+            images_high=images_high,
+            preexisting_overlap_pairs=preexisting_overlap_pairs,
+            preexisting_max_overlap_px=preexisting_max_overlap_px,
+        )
         overlap_corrected_pairs = 0
         max_overlap_before_px = 0
         remaining_overlap_pairs = 0
@@ -1143,6 +1535,9 @@ def split_and_resize_image(
 
         _save_tracking_overlay(img, output_folder, image_path.stem, codes, effective_crop_boxes)
         _save_tracking_index(output_folder, image_path.stem, codes, effective_crop_boxes, extension)
+        diagnostics["segmentation_backend"] = str(diagnostics.get("segmentation_backend", _segmentation_backend_name()))
+        diagnostics["independent_refinement_enabled"] = bool(diagnostics.get("independent_refinement_enabled", False))
+        diagnostics["independent_refined_cells"] = int(diagnostics.get("independent_refined_cells", 0) or 0)
         diagnostics["crop_margin_px"] = int(crop_margin)
         diagnostics["auto_straightened_crops"] = int(straightened_count)
         diagnostics["max_abs_straightening_deg"] = round(
@@ -1157,6 +1552,7 @@ def split_and_resize_image(
         diagnostics["max_overlap_before_correction_px"] = int(max_overlap_before_px)
         diagnostics["remaining_overlap_pairs"] = int(remaining_overlap_pairs)
         diagnostics["remaining_max_overlap_px"] = int(remaining_overlap_max_px)
+        diagnostics["pattern_fallback_used"] = bool(diagnostics.get("method") in {"fitted_regular_grid", "uniform_fallback"})
         diagnostics["orientation_mode"] = str(orientation_mode)
         diagnostics["orientation_rotated_crops"] = int(orientation_rotated_crops)
         _save_diagnostics(output_folder, image_path.stem, diagnostics, total_parts, smart_grid_requested=smart_grid)

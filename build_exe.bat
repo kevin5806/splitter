@@ -34,6 +34,7 @@ python -m PyInstaller ^
     --collect-all tkinterdnd2 ^
     --collect-all sv_ttk ^
     --collect-all cv2 ^
+    --collect-all skimage ^
     splitter_with_per_image.py
 
 if %errorlevel% neq 0 (

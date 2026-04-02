@@ -240,7 +240,9 @@ class SplitterUnitTests(unittest.TestCase):
     def test_build_diagnostic_summary_contains_key_signals(self):
         diagnostics = {
             "method": "direct_detected",
+            "segmentation_backend": "sauvola",
             "orientation_mode": "horizontal",
+            "independent_refined_cells": 3,
             "malformed_cell_flags": 2,
             "offscreen_cells": 1,
             "white_border_trimmed_crops": 3,
@@ -251,8 +253,10 @@ class SplitterUnitTests(unittest.TestCase):
         }
         summary = splitter.build_diagnostic_summary(diagnostics)
         self.assertIn("method=direct_detected", summary)
+        self.assertIn("seg=sauvola", summary)
         self.assertIn("orientation=horizontal", summary)
         self.assertIn("malformed=2", summary)
+        self.assertIn("independent_refined_cells", summary)
         self.assertIn("offscreen=1", summary)
         self.assertIn("white_trim=3", summary)
         self.assertIn("overlap_fixed=4", summary)

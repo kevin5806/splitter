@@ -19,6 +19,6 @@
   "per_image_output_folder": "Optional custom output subfolder for this image only.",
   "per_image_apply": "Save these overrides for the selected image.",
   "per_image_reset": "Discard overrides and fall back to the global defaults.",
-  "process_all_button": "Generate output for every image using global or custom settings; impossible files are auto-detected and skipped, crop skew is auto-corrected, and a final per-file report is shown.",
+  "process_all_button": "Generate output for every image using global or custom settings; impossible files are auto-detected and skipped, each cell is refined independently, unclear grids can fallback to pattern mode, crop skew is auto-corrected, and a final per-file report is shown.",
   "cancel_button": "Stop the current processing run immediately."
 }
